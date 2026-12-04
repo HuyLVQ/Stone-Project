@@ -138,7 +138,11 @@ def analyze_recording(recording, model=None, capture_factory=cv2.VideoCapture):
     segments, dropped, trusted = _recording_segments(recording)
     recording_path = Path(recording).resolve()
     image_directory = recording_path.parent / "inference_images"
-    image_directory.mkdir(parents=True, exist_ok=True)
+    try:
+        image_directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"[WARN] Cannot create image directory {image_directory}: {exc}", file=sys.stderr)
+        image_directory = None
     model = model or YOLO(str(pipeline.YOLO_MODEL_PATH))
     counts = {rock: 0 for rock in pipeline.ROCK_TYPES}
     sampled_expected = processed = skipped = 0
@@ -163,18 +167,24 @@ def analyze_recording(recording, model=None, capture_factory=cv2.VideoCapture):
             if len(weight_results) != 1:
                 raise RuntimeError("Weight inference returned an unexpected number of results")
             weight_result = weight_results[0]
-
-            rendered = _visualize_weight_inference(weight_result, frame)
-            image_path = image_directory / "{}_part{:04d}_frame{:08d}.jpg".format(
-                recording_path.stem, segment_number, frame_index)
-            if not cv2.imwrite(str(image_path), rendered):
-                raise RuntimeError("Could not save inference image: {}".format(image_path))
-
             frame_features.append(_weight_feature_row(weight_result))
             processed += 1
         except Exception as exc:
             skipped += 1
             print("[WARN] Skipped sampled frame {} in {}: {}".format(frame_index, path, exc),
+                  file=sys.stderr)
+            return
+
+        if image_directory is None:
+            return
+        try:
+            rendered = _visualize_weight_inference(weight_result, frame)
+            image_path = image_directory / "{}_part{:04d}_frame{:08d}.jpg".format(
+                recording_path.stem, segment_number, frame_index)
+            if not cv2.imwrite(str(image_path), rendered):
+                raise RuntimeError("Could not save inference image: {}".format(image_path))
+        except Exception as exc:
+            print(f"[WARN] Annotation failed for frame {frame_index} in {path}: {exc}",
                   file=sys.stderr)
 
     for segment_number, (path, physical_expected, _offsets) in enumerate(segments, start=1):
@@ -269,7 +279,7 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording")
-    args = parser.parse_args()`
+    args = parser.parse_args()
     print(analyze_recording(args.recording), flush=True)
 
 
