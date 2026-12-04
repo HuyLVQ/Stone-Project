@@ -269,7 +269,7 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording")
-    args = parser.parse_args()
+    args = parser.parse_args()`
     print(analyze_recording(args.recording), flush=True)
 
 
