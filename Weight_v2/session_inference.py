@@ -68,7 +68,7 @@ def _weight_feature_row(result):
             dimensions = pipeline.get_contour_dimensions(contour, pipeline.PIXEL2CM_WEIGHT)
             if dimensions is None:
                 continue
-            rock = pipeline.classify_rock(*dimensions)
+            rock = pipeline.classify_rock_for_weight(*dimensions)
             if rock not in pipeline.ROCK_TYPES:
                 continue
             row[f"count_{rock}"] += 1
@@ -77,60 +77,42 @@ def _weight_feature_row(result):
     return [row[column] for column in pipeline.FEATURE_COLUMNS]
 
 
-def _visualize_weight_inference(result, original):
-    """Draw the weight-pipeline classifications using YOLOModel's overlay style."""
-    drawn = original.copy()
-    overlay = drawn.copy()
-    colors = {
-        "mi_sang": (255, 120, 0),
-        "1x2": (0, 220, 0),
-        "2x4": (0, 220, 255),
-        "4x6": (0, 80, 255),
-    }
-
-    if result.masks is not None:
-        for object_id, contour_xy in enumerate(result.masks.xy):
-            contour = np.asarray(contour_xy, dtype=np.float32)
-            dimensions = pipeline.get_contour_dimensions(
-                contour, pipeline.PIXEL2CM_WEIGHT)
-            if dimensions is None:
-                continue
-            rock = pipeline.classify_rock(*dimensions)
-            if rock not in colors:
-                continue
-
-            contour_int = np.asarray(contour, dtype=np.int32)
-            rect = cv2.minAreaRect(contour)
-            box = np.int32(cv2.boxPoints(rect))
-            cv2.fillPoly(overlay, [contour_int], colors[rock])
-            cv2.polylines(drawn, [box], isClosed=True, color=(0, 255, 0), thickness=2)
-
-            moments = cv2.moments(contour_int)
-            if moments["m00"]:
-                center_x = int(moments["m10"] / moments["m00"])
-                center_y = int(moments["m01"] / moments["m00"])
-            else:
-                center_x, center_y = int(contour[0][0]), int(contour[0][1])
-            cv2.putText(drawn, "ID:{} - {}".format(object_id, rock),
-                        (center_x - 20, center_y), cv2.FONT_HERSHEY_SIMPLEX,
-                        2.0, (255, 255, 255), 1)
-
-    cv2.addWeighted(overlay, 0.28, drawn, 0.72, 0, drawn)
-    return drawn
-
-
-def _accumulate_counts(result, count_scale, counts):
+def _count_detections(result):
+    """Classify the retained masks once for both session counts and overlays."""
     if result.masks is None:
-        return
-    for contour_xy in result.masks.xy:
-        contour = np.asarray(contour_xy, dtype=np.float32)
-        if contour.ndim != 2 or len(contour) < 3 or not np.isfinite(contour).all():
+        return []
+    contours = result.masks.xy
+    indices = range(len(contours))
+    if len(contours) > 1:
+        indices = pipeline._keep_count_masks(result.masks.data.cpu().numpy())
+
+    detections = []
+    for index in indices:
+        contour = pipeline._refine_count_contour(result.orig_img, contours[index])
+        dimensions = pipeline.get_contour_dimensions(contour, pipeline.PIXEL2CM_COUNT)
+        if dimensions is None:
             continue
-        dimensions = pipeline.get_contour_dimensions(contour, count_scale)
-        if dimensions is not None:
-            rock = pipeline.classify_rock(*dimensions)
-            if rock in counts:
-                counts[rock] += 1
+        rock = pipeline.classify_rock_for_count(*dimensions)
+        if rock in pipeline.ROCK_TYPES:
+            detections.append((index, contour, rock))
+    return detections
+
+
+def _visualize_counts(detections, original):
+    drawn = original.copy()
+    for index, contour, rock in detections:
+        polygon = np.rint(contour).astype(np.int32)
+        color = pipeline.COUNT_COLORS[rock]
+        cv2.polylines(drawn, [polygon], True, color, 1, cv2.LINE_AA)
+        x, y, _, _ = cv2.boundingRect(polygon)
+        label = f"{index} - {rock}"
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        (width, height), baseline = cv2.getTextSize(label, font, 0.5, 1)
+        x = max(0, min(x, drawn.shape[1] - width - 3))
+        y = min(drawn.shape[0] - baseline, max(height + 2, y - 2))
+        cv2.rectangle(drawn, (x, y-height-2), (x+width+2, y+baseline), (20, 20, 20), -1)
+        cv2.putText(drawn, label, (x+1, y), font, 0.5, color, 1, cv2.LINE_AA)
+    return drawn
 
 
 def analyze_recording(recording, model=None, capture_factory=cv2.VideoCapture):
@@ -161,13 +143,15 @@ def analyze_recording(recording, model=None, capture_factory=cv2.VideoCapture):
             count_results = list(model(frame, verbose=False))
             if len(count_results) != 1:
                 raise RuntimeError("Count inference returned an unexpected number of results")
-            _accumulate_counts(count_results[0], pipeline.PIXEL2CM_COUNT, counts)
+            detections = _count_detections(count_results[0])
 
             weight_results = list(model(frame, conf=pipeline.YOLO_CONF_WEIGHT, verbose=False))
             if len(weight_results) != 1:
                 raise RuntimeError("Weight inference returned an unexpected number of results")
             weight_result = weight_results[0]
             frame_features.append(_weight_feature_row(weight_result))
+            for _, _, rock in detections:
+                counts[rock] += 1
             processed += 1
         except Exception as exc:
             skipped += 1
@@ -178,7 +162,7 @@ def analyze_recording(recording, model=None, capture_factory=cv2.VideoCapture):
         if image_directory is None:
             return
         try:
-            rendered = _visualize_weight_inference(weight_result, frame)
+            rendered = _visualize_counts(detections, frame)
             image_path = image_directory / "{}_part{:04d}_frame{:08d}.jpg".format(
                 recording_path.stem, segment_number, frame_index)
             if not cv2.imwrite(str(image_path), rendered):

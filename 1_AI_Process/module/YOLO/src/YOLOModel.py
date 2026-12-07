@@ -50,6 +50,7 @@ class YOLOImpl():
                   p_imageBytes: np.ndarray) -> np.ndarray:
         
         inferenceResult = self.m_model(p_imageBytes,
+                                       conf=0.1,
                                        verbose = False,
                                        device = self.m_device)
         return inferenceResult
@@ -273,13 +274,13 @@ class YOLOImpl():
                         widthInCM = min(width, height) * p_ratioScale
                         rockType = ""
                         
-                        if widthInCM < 1 or lengthInCM < 1:
+                        if widthInCM < 0.5 or lengthInCM < 0.5:
                             rockType = concernedRockType[0]
-                        elif (lengthInCM < 2.5 or widthInCM < 2.5) and lengthInCM >= 1 and widthInCM >= 1:
+                        elif (lengthInCM < 2.47 or widthInCM < 2.47) and lengthInCM >= 0.5 and widthInCM >= 0.5:
                             rockType = concernedRockType[1]
-                        elif (lengthInCM < 5 or widthInCM < 5) and lengthInCM >= 2.5 and widthInCM >= 2.5:
+                        elif (lengthInCM < 5.5 or widthInCM < 5.5) and lengthInCM >= 2.47 and widthInCM >= 2.47:
                             rockType = concernedRockType[2]
-                        elif 5 <= lengthInCM and 5 <= widthInCM:
+                        elif 5.5 <= lengthInCM and 5.5 <= widthInCM:
                             rockType = concernedRockType[3]
                         else:   
                             rockType = concernedRockType[4]

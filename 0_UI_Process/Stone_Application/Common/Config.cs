@@ -15,7 +15,7 @@ public enum CameraPixelFormat
 public static class Config
 {
     public const bool s_isDebugMode = true;
-
+        
     public const int EXPOSURE_TIME = 5_000;
     public const int TIME_INTERVAL = 100;
     public const int IPC_CAPTURE_INTERVAL_MS = 100;

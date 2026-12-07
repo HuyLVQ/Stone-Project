@@ -1,7 +1,7 @@
 """Utilities for rock video processing.
 
 Pipeline A:
-    Video -> sampled frames -> YOLO segmentation -> cumulative detection counts.
+    Video -> sampled frames -> YOLO segmentation -> GrabCut -> size classification -> cumulative counts.
 
 Pipeline B (frame-level mass estimation):
     Each sampled frame -> YOLO segmentation -> 12 frame-level features
@@ -45,8 +45,8 @@ YOLO_MODEL_PATH = MODEL_DIR / "YOLO" / "best260807.pt"
 # to match the existing project path; verify its training granularity.
 XGBOOST_MODEL_PATH = MODEL_DIR / "XGBoost" / "xgboost_v3.pkl"
 
-VIDEO_CUT_TIME = 0.77 #0.84  # seconds
-PIXEL2CM_COUNT = 17.4
+VIDEO_CUT_TIME = 0.80 #0.84  # seconds
+PIXEL2CM_COUNT = 12.4
 PIXEL2CM_WEIGHT = 14.8
 YOLO_CONF_WEIGHT = 0.10
 
@@ -247,15 +247,15 @@ def classify_rock_for_weight(length_cm: float, width_cm: float) -> Optional[str]
 def classify_rock_for_count(length_cm: float, width_cm: float) -> Optional[str]:
     """Classify rocks for the counting/classification pipeline.
 
-    Classification thresholds: <10 mm, <25 mm, <50 mm, and >=50 mm.
+    Classification thresholds: <5 mm, <24.7 mm, <55 mm, and >=55 mm.
     """
     shorter_side_mm = _get_shorter_side_mm(length_cm, width_cm)
     if shorter_side_mm is None:
         return None
 
-    if shorter_side_mm < 10:
+    if shorter_side_mm < 5:
         return "mi_sang"
-    if shorter_side_mm < 25:
+    if shorter_side_mm < 26:
         return "1x2"
     if shorter_side_mm < 50:
         return "2x4"
@@ -339,30 +339,173 @@ def _load_xgboost_model():
 # ============================================================
 
 
+# Bề rộng dải hiệu chỉnh (pixel trên frame gốc), chỉ dùng cho luồng đếm.
+COUNT_INNER_PX = 8
+COUNT_OUTER_PX = 3
+
+
+def _refine_count_contour(frame: np.ndarray, contour: np.ndarray) -> np.ndarray:
+    """Tinh chỉnh một viên trong ROI. Giữ contour YOLO nếu thiếu mẫu tin cậy."""
+    points = np.asarray(contour, dtype=np.float32)
+    if points.ndim != 2 or points.shape[1] != 2 or len(points) < 3:
+        return contour
+    if not np.isfinite(points).all():
+        return contour
+    polygon = np.rint(points).astype(np.int32)
+    x, y, w, h = cv2.boundingRect(polygon)
+    pad = COUNT_OUTER_PX + 10
+    x0, y0 = max(0, x - pad), max(0, y - pad)
+    x1 = min(frame.shape[1], x + w + pad)
+    y1 = min(frame.shape[0], y + h + pad)
+    if x0 >= x1 or y0 >= y1:
+        return contour
+
+    roi = frame[y0:y1, x0:x1]
+    mask = np.zeros(roi.shape[:2], dtype=np.uint8)
+    offset = np.array([x0, y0], dtype=np.int32)
+    cv2.fillPoly(mask, [polygon - offset], 1)
+
+    # Với mi sàng, thu hẹp dải sửa để còn lõi đá làm mẫu cho GrabCut.
+    depth = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    inner = min(COUNT_INNER_PX, max(1, int(depth.max() / 2)))
+    core = depth > inner
+    diameter = 2 * COUNT_OUTER_PX + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (diameter, diameter))
+    allowed = cv2.dilate(mask, kernel)
+    if np.count_nonzero(core) < 5 or np.count_nonzero(allowed == 0) < 5:
+        return contour
+
+    seeds = np.full(mask.shape, cv2.GC_BGD, dtype=np.uint8)
+    seeds[allowed > 0] = cv2.GC_PR_BGD
+    seeds[mask > 0] = cv2.GC_PR_FGD
+    seeds[core] = cv2.GC_FGD
+    bg = np.zeros((1, 65), dtype=np.float64)
+    fg = np.zeros_like(bg)
+    try:
+        cv2.grabCut(roi, seeds, None, bg, fg, 3, cv2.GC_INIT_WITH_MASK)
+    except cv2.error:
+        return contour
+
+    stone = np.isin(seeds, (cv2.GC_FGD, cv2.GC_PR_FGD)).astype(np.uint8)
+    _, labels = cv2.connectedComponents(stone)
+    # Giữ vùng chứa nhiều pixel lõi nhất, loại các đốm rời ở ngoài viên.
+    core_votes = np.bincount(labels[core])
+    chosen = int(np.argmax(core_votes[1:])) + 1
+    component = (labels == chosen).astype(np.uint8)
+    outlines, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not outlines or cv2.contourArea(outlines[0]) <= 0:
+        return contour
+    return outlines[0].reshape(-1, 2) + offset
+
+
+COUNT_COLORS = {"mi_sang": (0, 220, 255), "1x2": (80, 225, 80),
+                "2x4": (255, 180, 60), "4x6": (200, 100, 255)}
+
+
+COUNT_MASK_OVERLAP = 0.75
+
+
+def _keep_count_masks(bitmaps: np.ndarray) -> list[int]:
+    """Return original instance indices after suppressing contained masks."""
+    if len(bitmaps) < 2:
+        return list(range(len(bitmaps)))
+
+    # Use YOLO's binary masks at their native resolution (no upsampling).
+    candidates = []
+    for index, mask in enumerate(bitmaps):
+        rows = np.flatnonzero(mask.any(axis=1))
+        cols = np.flatnonzero(mask.any(axis=0))
+        if not len(rows):
+            continue
+        x, right = int(cols[0]), int(cols[-1]) + 1
+        y, bottom = int(rows[0]), int(rows[-1]) + 1
+        area = np.count_nonzero(mask[y:bottom, x:right])
+        candidates.append((area, index, x, y, right, bottom))
+
+    # Stable sort keeps the earlier YOLO detection when areas are equal.
+    kept = []
+    for candidate in sorted(candidates, key=lambda item: -item[0]):
+        area, index, x, y, right, bottom = candidate
+        limit = COUNT_MASK_OVERLAP * area
+        for _, other, ox, oy, oright, obottom in kept:
+            left, top = max(x, ox), max(y, oy)
+            end_x, end_y = min(right, oright), min(bottom, obottom)
+            if left >= end_x or top >= end_y:
+                continue
+            if (end_x - left) * (end_y - top) <= limit:
+                continue
+            region = np.s_[top:end_y, left:end_x]
+            intersection = np.count_nonzero(
+                np.logical_and(bitmaps[index][region], bitmaps[other][region])
+            )
+            if intersection > limit:
+                break
+        else:
+            kept.append(candidate)
+    return sorted(item[1] for item in kept)
+
+
 def count_rocks() -> dict[str, int]:
     """Count detection occurrences across all sampled frames (not unique rocks)."""
     if PIXEL2CM_COUNT <= 0:
         raise ValueError("PIXEL2CM_COUNT phải lớn hơn 0.")
 
     frame_paths = _get_frame_paths()
+    from tempfile import mkdtemp
+
     model = _load_yolo_model()
+    output_root = data_folder / "ket_qua_phan_loai"
+    output_root.mkdir(parents=True, exist_ok=True)
+    output_dir = Path(mkdtemp(prefix="lan_chay_", dir=output_root))
+    print(f"Thư mục ảnh phân loại: {output_dir}")
     counts = {rock: 0 for rock in ROCK_TYPES}
 
     print("\n========== PIPELINE A: ĐẾM ĐÁ ==========")
     print(f"Tỉ lệ đếm: {PIXEL2CM_COUNT} pixel/cm")
 
     for frame_idx, img_path in enumerate(frame_paths, start=1):
-        results = model(str(img_path), verbose=False)
-        for result in results:
-            if result.masks is None:
-                continue
-            for contour in result.masks.xy:
-                dims = get_contour_dimensions(contour, PIXEL2CM_COUNT)
+        result = model(str(img_path), verbose=False)[0]
+        canvas = result.orig_img.copy()
+        frame_counts = dict.fromkeys(ROCK_TYPES, 0)
+        if result.masks is not None:
+            contours = result.masks.xy
+            indices = range(len(contours))
+            if len(contours) > 1:
+                indices = _keep_count_masks(result.masks.data.cpu().numpy())
+            for index in indices:
+                contour = contours[index]
+                refined = _refine_count_contour(result.orig_img, contour)
+                dims = get_contour_dimensions(refined, PIXEL2CM_COUNT)
                 if dims is None:
                     continue
                 rock_type = classify_rock_for_count(*dims)
                 if rock_type in counts:
                     counts[rock_type] += 1
+                    frame_counts[rock_type] += 1
+                    polygon = np.rint(refined).astype(np.int32)
+                    color = COUNT_COLORS[rock_type]
+                    cv2.drawContours(canvas, [polygon], -1, color, 1, cv2.LINE_AA)
+                    x, y, _, _ = cv2.boundingRect(polygon)
+                    label = "Mi sang" if rock_type == "mi_sang" else rock_type
+                    font = cv2.FONT_HERSHEY_SIMPLEX
+                    (tw, th), baseline = cv2.getTextSize(label, font, 0.5, 1)
+                    x = max(0, min(x, canvas.shape[1] - tw - 3))
+                    y = min(canvas.shape[0] - baseline, max(th + 2, y - 3))
+                    cv2.rectangle(canvas, (x, y-th-2), (x+tw+2, y+baseline), (20, 20, 20), -1)
+                    cv2.putText(canvas, label, (x+1, y), font, 0.5, color, 1, cv2.LINE_AA)
+
+        summary = "   ".join(f"{key}: {value}" for key, value in frame_counts.items())
+        header = f"{img_path.stem}   |   {summary}"
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        width = cv2.getTextSize(header, font, 0.55, 1)[0][0]
+        preview = cv2.copyMakeBorder(canvas, 32, 0, 0, max(0, width+16-canvas.shape[1]),
+                                     cv2.BORDER_CONSTANT, value=(20, 20, 20))
+        cv2.putText(preview, header, (8, 22), font, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+        out_path = output_dir / img_path.name
+        ok, encoded = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if not ok:
+            raise RuntimeError(f"Không thể mã hóa ảnh phân loại: {out_path}")
+        out_path.write_bytes(encoded.tobytes())
 
         print(
             f"\rĐang đếm đá: frame {frame_idx}/{len(frame_paths)}",
