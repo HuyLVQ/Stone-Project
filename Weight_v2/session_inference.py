@@ -1,4 +1,5 @@
 """Run the Weight_v2/test.py pipeline on finalized session recordings."""
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -92,14 +93,15 @@ def _count_detections(result):
         dimensions = pipeline.get_contour_dimensions(contour, pipeline.PIXEL2CM_COUNT)
         if dimensions is None:
             continue
-        rock = pipeline.classify_rock_for_count(*dimensions)
+        rock = pipeline.classify_count_contour(dimensions, contour)
         if rock in pipeline.ROCK_TYPES:
             detections.append((index, contour, rock))
     return detections
 
 
-def _visualize_counts(detections, original):
+def _visualize_counts(detections, original, merged_outlines=()):
     drawn = original.copy()
+    pipeline._draw_merged_outlines(drawn, merged_outlines)
     for index, contour, rock in detections:
         polygon = np.rint(contour).astype(np.int32)
         color = pipeline.COUNT_COLORS[rock]
@@ -115,8 +117,24 @@ def _visualize_counts(detections, original):
     return drawn
 
 
+@dataclass
+class _CountFrame:
+    position: int
+    interval: int
+    fps: float
+    image: np.ndarray
+    name: str
+    objects: list
+    ids: dict
+    merged_outlines: list
+
+
 def analyze_recording(recording, model=None, capture_factory=cv2.VideoCapture):
     """Sample test.py intervals and return count plus summed per-frame XGBoost weight."""
+    if not callable(getattr(pipeline, "classify_count_contour", None)):
+        raise RuntimeError(f"Please update utils_v2.py at {pipeline.__file__}")
+    if not callable(getattr(pipeline, "_match_frame_edges", None)):
+        raise RuntimeError(f"Missing _match_frame_edges in {pipeline.__file__}")
     segments, dropped, trusted = _recording_segments(recording)
     recording_path = Path(recording).resolve()
     image_directory = recording_path.parent / "inference_images"
@@ -135,8 +153,24 @@ def analyze_recording(recording, model=None, capture_factory=cv2.VideoCapture):
     timeline_start = 0
     unopened = []
 
+    pending = None
+
+    def finish_count(sample):
+        for _, rock in sample.objects:
+            counts[rock] += 1
+        if image_directory is None:
+            return
+        try:
+            labels = [(sample.ids[id(poly)], poly, rock) for poly, rock in sample.objects]
+            rendered = _visualize_counts(labels, sample.image, sample.merged_outlines)
+            image_path = image_directory / sample.name
+            if not cv2.imwrite(str(image_path), rendered):
+                raise RuntimeError(f"Could not save inference image: {image_path}")
+        except Exception as exc:
+            print(f"[WARN] Annotation failed for {sample.name}: {exc}", file=sys.stderr)
+
     def process_frame(frame_index, frame, path, segment_number):
-        nonlocal processed, skipped
+        nonlocal pending, processed, skipped
         try:
             # Match test.py: count with YOLO defaults, then independently run
             # the weight feature pipeline with its configured confidence.
@@ -149,27 +183,32 @@ def analyze_recording(recording, model=None, capture_factory=cv2.VideoCapture):
             if len(weight_results) != 1:
                 raise RuntimeError("Weight inference returned an unexpected number of results")
             weight_result = weight_results[0]
-            frame_features.append(_weight_feature_row(weight_result))
-            for _, _, rock in detections:
-                counts[rock] += 1
-            processed += 1
+            weight_row = _weight_feature_row(weight_result)
         except Exception as exc:
             skipped += 1
             print("[WARN] Skipped sampled frame {} in {}: {}".format(frame_index, path, exc),
                   file=sys.stderr)
             return
 
-        if image_directory is None:
-            return
-        try:
-            rendered = _visualize_counts(detections, frame)
-            image_path = image_directory / "{}_part{:04d}_frame{:08d}.jpg".format(
-                recording_path.stem, segment_number, frame_index)
-            if not cv2.imwrite(str(image_path), rendered):
-                raise RuntimeError("Could not save inference image: {}".format(image_path))
-        except Exception as exc:
-            print(f"[WARN] Annotation failed for frame {frame_index} in {path}: {exc}",
-                  file=sys.stderr)
+        name = f"{recording_path.stem}_part{segment_number:04d}_frame{frame_index:08d}.jpg"
+        current = _CountFrame(
+            timeline_start + frame_index, interval, fps, frame, name,
+            [(poly, rock) for _, poly, rock in detections],
+            {id(poly): index for index, poly, _ in detections},
+            [],
+        )
+        if pending is not None:
+            if (current.position - pending.position == interval
+                    and pending.interval == interval and math.isclose(pending.fps, fps)
+                    and pending.image.shape == frame.shape):
+                merged = pipeline._match_frame_edges(pending.objects, current.objects, frame.shape,
+                                                     current.merged_outlines)
+                if merged:
+                    print(f"[COUNT] {pending.name} -> {name}: merged={merged}", file=sys.stderr)
+            finish_count(pending)
+        pending = current
+        frame_features.append(weight_row)
+        processed += 1
 
     for segment_number, (path, physical_expected, _offsets) in enumerate(segments, start=1):
         capture = capture_factory(str(path))
@@ -236,6 +275,9 @@ def analyze_recording(recording, model=None, capture_factory=cv2.VideoCapture):
         finally:
             capture.release()
             timeline_start += physical_expected if physical_expected is not None else frame_index
+
+    if pending is not None:
+        finish_count(pending)
 
     if processed == 0:
         if unopened:

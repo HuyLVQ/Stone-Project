@@ -45,8 +45,12 @@ YOLO_MODEL_PATH = MODEL_DIR / "YOLO" / "best260807.pt"
 # to match the existing project path; verify its training granularity.
 XGBOOST_MODEL_PATH = MODEL_DIR / "XGBoost" / "xgboost_v3.pkl"
 
-VIDEO_CUT_TIME = 0.80 #0.84  # seconds
+VIDEO_CUT_TIME = 0.8 #0.84  # seconds
 PIXEL2CM_COUNT = 12.4
+# Chỉ áp dụng cho luồng đếm. Khoảng xét diện tích là [24, 32) mm.
+COUNT_TRANSITION_MIN_MM = 22.0
+COUNT_TRANSITION_MAX_MM = 32.0
+COUNT_AREA_THRESHOLD_CM2 = 8.0
 PIXEL2CM_WEIGHT = 14.8
 YOLO_CONF_WEIGHT = 0.10
 
@@ -244,22 +248,37 @@ def classify_rock_for_weight(length_cm: float, width_cm: float) -> Optional[str]
     return "4x6"
 
 
-def classify_rock_for_count(length_cm: float, width_cm: float) -> Optional[str]:
-    """Classify rocks for the counting/classification pipeline.
-
-    Classification thresholds: <5 mm, <24.7 mm, <55 mm, and >=55 mm.
-    """
-    shorter_side_mm = _get_shorter_side_mm(length_cm, width_cm)
-    if shorter_side_mm is None:
+def classify_rock_for_count(
+    length_cm: float, width_cm: float, area_cm2: Optional[float] = None
+) -> Optional[str]:
+    """Dùng diện tích trong vùng chuyển tiếp. Giữ ngưỡng 28 mm cho mã cũ thiếu diện tích."""
+    side = _get_shorter_side_mm(length_cm, width_cm)
+    if side is None:
         return None
-
-    if shorter_side_mm < 5:
+    if side < 5:
         return "mi_sang"
-    if shorter_side_mm < 26:
+    if side < COUNT_TRANSITION_MIN_MM:
         return "1x2"
-    if shorter_side_mm < 50:
+    if side < COUNT_TRANSITION_MAX_MM:
+        if area_cm2 is None or not np.isfinite(area_cm2) or area_cm2 <= 0:
+            return "1x2" if side < 28 else "2x4"
+        return "1x2" if area_cm2 < COUNT_AREA_THRESHOLD_CM2 else "2x4"
+    if side < 53:
         return "2x4"
     return "4x6"
+
+
+def classify_count_contour(dimensions, contour, second_piece=None):
+    """Dùng chung cho video và phiên ghi. Chỉ đo diện tích khi cần."""
+    side = min(dimensions) * 10.0
+    area_cm2 = None
+    if COUNT_TRANSITION_MIN_MM <= side < COUNT_TRANSITION_MAX_MM:
+        area_px = cv2.contourArea(np.ascontiguousarray(contour, dtype=np.float32))
+        if second_piece is not None:
+            # Đo riêng từng mảnh để tránh tạo cạnh giả nối hai contour.
+            area_px += cv2.contourArea(np.ascontiguousarray(second_piece, dtype=np.float32))
+        area_cm2 = area_px / (PIXEL2CM_COUNT ** 2)
+    return classify_rock_for_count(*dimensions, area_cm2=area_cm2)
 
 
 def classify_rock(length_cm: float, width_cm: float) -> Optional[str]:
@@ -445,6 +464,108 @@ def _keep_count_masks(bitmaps: np.ndarray) -> list[int]:
     return sorted(item[1] for item in kept)
 
 
+# Hướng chuyển động trên ảnh gốc. Chọn "down", "up", "right" hoặc "left".
+# Chỉ dùng ghép mép khi băng tải đi gần đúng một chiều dài ảnh mỗi kỳ lấy mẫu.
+COUNT_BELT_DIRECTION = "up"
+COUNT_EDGE_PX = 1
+
+
+def _edge_span(contour, axis, edge):
+    near = contour[np.abs(contour[:, axis] - edge) <= COUNT_EDGE_PX, 1-axis]
+    if len(near) < 2:
+        return None
+    return float(near.min()), float(near.max()) + 1
+
+
+def _match_frame_edges(first, second, shape, merged_outlines=None):
+    """Ghép hai mảnh duy nhất ở hai mép tương ứng của các ảnh liên tiếp."""
+    direction = COUNT_BELT_DIRECTION
+    if direction not in ("up", "down", "left", "right"):
+        raise ValueError("COUNT_BELT_DIRECTION: up, down, left, right")
+    axis = 1 if direction in ("up", "down") else 0
+    size = shape[1-axis]
+    forward = direction in ("down", "right")
+    entry, exit_edge = (0, size-1) if forward else (size-1, 0)
+    left = [(i, _edge_span(poly, axis, entry)) for i, (poly, _) in enumerate(first)]
+    right = [(j, _edge_span(poly, axis, exit_edge)) for j, (poly, _) in enumerate(second)]
+    pairs = []
+    for i, span in left:
+        if span is None:
+            continue
+        for j, other in right:
+            if other is None:
+                continue
+            overlap = min(span[1], other[1]) - max(span[0], other[0])
+            union = max(span[1], other[1]) - min(span[0], other[0])
+            narrow = min(span[1] - span[0], other[1] - other[0])
+            center_gap = abs(sum(span) - sum(other)) / 2
+            close_centers = center_gap <= min(10.0, 0.30 * narrow)
+            if overlap >= 0.20 * union or (
+                close_centers and overlap >= 0.20 * narrow and narrow >= 0.20 * union
+            ):
+                pairs.append((i, j))
+    # Một mảnh có nhiều ứng viên: giữ cách đếm ban đầu.
+    from collections import Counter
+    n_first = Counter(i for i, j in pairs)
+    n_second = Counter(j for i, j in pairs)
+    shift = np.zeros(2, np.float32)
+    shift[axis] = size if forward else -size
+    remove = set()
+    for i, j in pairs:
+        if n_first[i] != 1 or n_second[j] != 1:
+            continue
+        poly, _ = first[i]
+        combined = np.vstack((poly + shift, second[j][0]))
+        dims = get_contour_dimensions(combined, PIXEL2CM_COUNT)
+        if dims is not None:
+            first[i] = (poly, classify_count_contour(dims, poly, second[j][0]))
+            if merged_outlines is not None:
+                merged_outlines.append(second[j][0])
+            remove.add(j)
+    second[:] = [obj for j, obj in enumerate(second) if j not in remove]
+    return len(remove)
+
+
+def _draw_merged_outlines(canvas, polygons):
+    """Mark second-frame fragments already counted in the preceding frame."""
+    for poly in polygons:
+        cv2.polylines(canvas, [np.rint(poly).astype(np.int32)], True,
+                      (255, 255, 255), 1, cv2.LINE_AA)
+
+
+def _sampled_count_frames(frame_paths, model):
+    pending = None
+    merged = 0
+    for img_path in frame_paths:
+        result = model(str(img_path), verbose=False)[0]
+        objects = []
+        if result.masks is not None:
+            contours = result.masks.xy
+            indices = range(len(contours))
+            if len(contours) > 1:
+                indices = _keep_count_masks(result.masks.data.cpu().numpy())
+            for index in indices:
+                poly = _refine_count_contour(result.orig_img, contours[index])
+                dims = get_contour_dimensions(poly, PIXEL2CM_COUNT)
+                if dims is not None:
+                    objects.append((poly, classify_count_contour(dims, poly)))
+        outlines = []
+        current = (img_path, result.orig_img, objects, outlines)
+        if pending is not None:
+            old_path, old_frame, old_objects, _ = pending
+            if (old_frame.shape == result.orig_img.shape and
+                    int(img_path.stem.split("_")[-1]) == int(old_path.stem.split("_")[-1]) + 1):
+                pair_count = _match_frame_edges(old_objects, objects, old_frame.shape, outlines)
+                if pair_count:
+                    print(f"\n{old_path.stem} -> {img_path.stem}: ghép {pair_count} cặp")
+                merged += pair_count
+            yield pending
+        pending = current
+    if pending is not None:
+        yield pending
+    print(f"\nSố cặp mảnh đá đã ghép giữa hai frame: {merged}")
+
+
 def count_rocks() -> dict[str, int]:
     """Count detection occurrences across all sampled frames (not unique rocks)."""
     if PIXEL2CM_COUNT <= 0:
@@ -463,36 +584,27 @@ def count_rocks() -> dict[str, int]:
     print("\n========== PIPELINE A: ĐẾM ĐÁ ==========")
     print(f"Tỉ lệ đếm: {PIXEL2CM_COUNT} pixel/cm")
 
-    for frame_idx, img_path in enumerate(frame_paths, start=1):
-        result = model(str(img_path), verbose=False)[0]
-        canvas = result.orig_img.copy()
+    samples = _sampled_count_frames(frame_paths, model)
+    for frame_idx, (img_path, original, objects, outlines) in enumerate(samples, start=1):
+        canvas = original.copy()
+        _draw_merged_outlines(canvas, outlines)
         frame_counts = dict.fromkeys(ROCK_TYPES, 0)
-        if result.masks is not None:
-            contours = result.masks.xy
-            indices = range(len(contours))
-            if len(contours) > 1:
-                indices = _keep_count_masks(result.masks.data.cpu().numpy())
-            for index in indices:
-                contour = contours[index]
-                refined = _refine_count_contour(result.orig_img, contour)
-                dims = get_contour_dimensions(refined, PIXEL2CM_COUNT)
-                if dims is None:
-                    continue
-                rock_type = classify_rock_for_count(*dims)
-                if rock_type in counts:
-                    counts[rock_type] += 1
-                    frame_counts[rock_type] += 1
-                    polygon = np.rint(refined).astype(np.int32)
-                    color = COUNT_COLORS[rock_type]
-                    cv2.drawContours(canvas, [polygon], -1, color, 1, cv2.LINE_AA)
-                    x, y, _, _ = cv2.boundingRect(polygon)
-                    label = "Mi sang" if rock_type == "mi_sang" else rock_type
-                    font = cv2.FONT_HERSHEY_SIMPLEX
-                    (tw, th), baseline = cv2.getTextSize(label, font, 0.5, 1)
-                    x = max(0, min(x, canvas.shape[1] - tw - 3))
-                    y = min(canvas.shape[0] - baseline, max(th + 2, y - 3))
-                    cv2.rectangle(canvas, (x, y-th-2), (x+tw+2, y+baseline), (20, 20, 20), -1)
-                    cv2.putText(canvas, label, (x+1, y), font, 0.5, color, 1, cv2.LINE_AA)
+        for refined, rock_type in objects:
+            if rock_type not in counts:
+                continue
+            counts[rock_type] += 1
+            frame_counts[rock_type] += 1
+            polygon = np.rint(refined).astype(np.int32)
+            color = COUNT_COLORS[rock_type]
+            cv2.drawContours(canvas, [polygon], -1, color, 1, cv2.LINE_AA)
+            x, y, _, _ = cv2.boundingRect(polygon)
+            label = "Mi sang" if rock_type == "mi_sang" else rock_type
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            (tw, th), baseline = cv2.getTextSize(label, font, 0.5, 1)
+            x = max(0, min(x, canvas.shape[1] - tw - 3))
+            y = min(canvas.shape[0] - baseline, max(th + 2, y - 3))
+            cv2.rectangle(canvas, (x, y-th-2), (x+tw+2, y+baseline), (20, 20, 20), -1)
+            cv2.putText(canvas, label, (x+1, y), font, 0.5, color, 1, cv2.LINE_AA)
 
         summary = "   ".join(f"{key}: {value}" for key, value in frame_counts.items())
         header = f"{img_path.stem}   |   {summary}"
